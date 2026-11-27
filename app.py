@@ -17,8 +17,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PARQUET = os.path.join(HERE, "data", "jobs.parquet").replace("\\", "/")
+LOCAL_PARQUET = os.path.join(HERE, "data", "jobs.parquet")   # fallback copy (in this repo)
 GEOJSON = os.path.join(HERE, "data", "india_states.geojson")
+# The live data lives in a PRIVATE Hugging Face dataset (no GitHub 100 MB limit, not public).
+# Read with the read-only token saved in Streamlit Secrets as HF_TOKEN.
+HF_REPO, HF_FILE = "Shreekanthkr/Jobs", "jobs.parquet"
+HF_CHECK_SECONDS = 1800                                      # look for a newer upload every 30 min
 
 st.set_page_config(page_title="Talent Demand Intelligence", page_icon="\U0001F4CA",
                    layout="wide", initial_sidebar_state="expanded")
@@ -27,31 +31,68 @@ st.set_page_config(page_title="Talent Demand Intelligence", page_icon="\U0001F4C
 ACCENT, ACCENT2, GOLD, MUTE = "#4d8dff", "#36d0b4", "#f4b740", "#7f8bad"
 
 # ---------------------------------------------------------------- data access (read-only)
+def _hf_token():
+    try:
+        return st.secrets.get("HF_TOKEN")
+    except Exception:                                        # no secrets file (local run)
+        return os.environ.get("HF_TOKEN")
+
+
+@st.cache_data(ttl=HF_CHECK_SECONDS, show_spinner="Loading the latest data…")
+def parquet_path():
+    """Path of the newest jobs.parquet: downloaded from the private HF dataset (re-checked every
+    30 min; only re-downloads when the file changed), else the copy in this repo."""
+    try:
+        from huggingface_hub import hf_hub_download
+        # token: Streamlit secret HF_TOKEN; if absent, the machine's saved `hf auth login` (local runs)
+        return hf_hub_download(HF_REPO, HF_FILE, repo_type="dataset",
+                               token=_hf_token() or None).replace("\\", "/")
+    except Exception as e:
+        print(f"HF download failed, using local copy: {e!r}")
+    return LOCAL_PARQUET.replace("\\", "/")
+
+
 def _mtime():
     try:
-        return os.path.getmtime(PARQUET)
+        return os.path.getmtime(parquet_path())
     except OSError:
         return 0.0
 
 
-@st.cache_resource
-def _con(_v):
+def _version():
+    return f"{parquet_path()}|{_mtime()}"
+
+
+@st.cache_resource(max_entries=2)   # `v` (no underscore) IS part of the cache key -> new file, new view
+def _con(v):
     c = duckdb.connect(database=":memory:")
-    c.execute(f"CREATE VIEW jobs AS SELECT * FROM read_parquet('{PARQUET}')")
+    c.execute(f"CREATE VIEW jobs AS SELECT * FROM read_parquet('{v.split('|')[0]}')")
     return c
 
 
 def con():
-    return _con(_mtime())
+    return _con(_version())
+
+
+def asof_time():
+    """When the data was exported (stored in the file), else the file's modified time."""
+    try:
+        import pyarrow.parquet as papq
+        md = papq.read_schema(parquet_path()).metadata or {}
+        if b"exported_at" in md:
+            return pd.to_datetime(md[b"exported_at"].decode())
+    except Exception:
+        pass
+    return pd.to_datetime(_mtime(), unit="s")
 
 
 @st.cache_data(show_spinner=False, max_entries=256)   # bound cache so memory stays flat
-def q(sql, params, _v):
+def q(sql, params, v):                                   # v = data version -> cached per file
     return con().cursor().execute(sql, list(params)).df()
 
 
 def run(sql, params=()):
-    return q(sql, tuple(params), _mtime())
+    return q(sql, tuple(params), _version())
 
 
 def one(sql, params=()):
@@ -378,7 +419,7 @@ REAL_CO = ("company IS NOT NULL AND company<>'(not specified)' AND company NOT I
            "'employer','client of','hiring company','recruiter')")
 
 # ---------------------------------------------------------------- masthead + KPIs
-asof = pd.to_datetime(_mtime(), unit="s")
+asof = asof_time()
 st.markdown(f"""<div class="mast"><div class="mark"></div>
   <div><h1>Talent Demand Intelligence</h1>
        <div class="sub">All-India job-market postings &nbsp;·&nbsp; normalized &amp; de-duplicated</div></div>
@@ -690,8 +731,14 @@ with tabs[6]:
         "posted_on": st.column_config.DatetimeColumn("posted", format="YYYY-MM-DD"),
         "salary_monthly_min": st.column_config.NumberColumn("pay min/mo", format="₹%d"),
         "salary_monthly_max": st.column_config.NumberColumn("pay max/mo", format="₹%d")})
-    # build the full CSV only on demand (keeps memory flat; 1M+ rows aren't materialized on every view)
-    if st.checkbox(f"Prepare download of all {grp(k.jobs)} filtered records"):
+    # build the full CSV only on demand (keeps memory flat; 1M+ rows aren't materialized on every view).
+    # CAPPED: an unfiltered download (1.6M rows = ~466 MB CSV, >1.3 GB RAM) crashed the app on 27 Nov 2026.
+    DL_MAX = 100_000
+    if int(k.jobs) > DL_MAX:
+        st.info(f"Download is available for up to {DL_MAX:,} records. {grp(k.jobs)} postings match "
+                f"right now — narrow the filters in the sidebar (e.g. job family, state, date range) "
+                f"to download them.")
+    elif st.checkbox(f"Prepare download of all {grp(k.jobs)} filtered records"):
         full = con().cursor().execute(f"""SELECT title, company, city, state, location,
                    job_family, sub_family, role, industry, industry_sector,
                    salary_min, salary_max, salary_monthly_min, salary_monthly_max,

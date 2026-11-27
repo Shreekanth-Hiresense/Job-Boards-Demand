@@ -3,3 +3,4 @@ duckdb
 pandas
 pyarrow
 plotly
+huggingface_hub
