@@ -1,0 +1,4 @@
+# data lives in the private Hugging Face dataset Shreekanthkr/Jobs, never in this public repo
+data/jobs.parquet
+*.parquet
+__pycache__/
